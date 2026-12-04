@@ -18,27 +18,29 @@ type imgFile struct {
 	Name         string
 	Size         int64
 	ModifiedTime string
+	Version      int64
+	MD5          string
 }
 
 var errLimitReached = errors.New("limit reached")
 
-func listImages(ctx context.Context, srv *drive.Service, minSize int64, processed map[string]bool, limit int) ([]imgFile, error) {
+func listImages(ctx context.Context, srv *drive.Service, minSize int64, processed map[string]logEntry, limit, maxSize int) ([]imgFile, error) {
 	var out []imgFile
 	err := srv.Files.List().
-		Q("mimeType='image/jpeg' and trashed=false").
-		Fields("nextPageToken, files(id, name, size, modifiedTime)").
+		Q("'me' in owners and mimeType='image/jpeg' and trashed=false").
+		Fields("nextPageToken, files(id, name, size, modifiedTime, version, md5Checksum)").
 		PageSize(1000).
 		Spaces("drive").
 		Pages(ctx, func(res *drive.FileList) error {
 			for _, f := range res.Files {
-				if f.Size <= minSize || processed[f.Id] {
+				if e, ok := processed[f.Id]; f.Size <= minSize || ok && e.matches(f.Md5Checksum, f.Size, maxSize) {
 					continue
 				}
 				out = append(out, imgFile{
 					ID:           f.Id,
 					Name:         f.Name,
 					Size:         f.Size,
-					ModifiedTime: f.ModifiedTime,
+					ModifiedTime: f.ModifiedTime, Version: f.Version, MD5: f.Md5Checksum,
 				})
 				if limit > 0 && len(out) >= limit {
 					return errLimitReached
@@ -71,16 +73,26 @@ func download(ctx context.Context, srv *drive.Service, fileID string) ([]byte, e
 
 // replaceContent updates the file content in place, preserving the original
 // modifiedTime so Drive's "Recent" / sort-by-date isn't disturbed.
-func replaceContent(ctx context.Context, srv *drive.Service, fileID, mimeType, origModifiedTime string, content []byte) error {
-	meta := &drive.File{MimeType: mimeType}
-	if origModifiedTime != "" {
-		meta.ModifiedTime = origModifiedTime
+func replaceContent(ctx context.Context, srv *drive.Service, f imgFile, content []byte) error {
+	if f.Version == 0 || f.MD5 == "" || f.ModifiedTime == "" {
+		return fmt.Errorf("incomplete file metadata")
 	}
 	return withRetry(ctx, func() error {
-		_, err := srv.Files.Update(fileID, meta).
-			Media(bytes.NewReader(content), googleapi.ContentType(mimeType)).
-			Context(ctx).
-			Do()
+		current, err := srv.Files.Get(f.ID).Fields("ownedByMe,trashed,mimeType,version,md5Checksum,modifiedTime").Context(ctx).Do()
+		if err != nil {
+			return err
+		}
+		if !current.OwnedByMe || current.Trashed || current.MimeType != "image/jpeg" ||
+			current.Version != f.Version || current.Md5Checksum != f.MD5 || current.ModifiedTime != f.ModifiedTime {
+			return fmt.Errorf("file changed since listing; run again")
+		}
+		update := srv.Files.Update(f.ID, &drive.File{MimeType: "image/jpeg", ModifiedTime: f.ModifiedTime}).
+			Media(bytes.NewReader(content), googleapi.ContentType("image/jpeg"), googleapi.ChunkSize(0)).
+			Context(ctx)
+		if etag := current.Header.Get("ETag"); etag != "" {
+			update.Header().Set("If-Match", etag)
+		}
+		_, err = update.Do()
 		return err
 	})
 }

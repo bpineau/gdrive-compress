@@ -3,7 +3,9 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -73,7 +75,20 @@ func saveToken(t *oauth2.Token) error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(p, b, 0o600)
+	f, err := os.CreateTemp(filepath.Dir(p), ".token-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(f.Name())
+	_, err = f.Write(b)
+	closeErr := f.Close()
+	if err != nil {
+		return err
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(f.Name(), p)
 }
 
 func openBrowser(u string) {
@@ -108,22 +123,28 @@ func interactiveAuth(ctx context.Context, cfg *oauth2.Config) (*oauth2.Token, er
 		err  error
 	}
 	ch := make(chan result, 1)
+	finish := func(res result) {
+		select {
+		case ch <- res:
+		default:
+		}
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/callback", func(w http.ResponseWriter, r *http.Request) {
 		q := r.URL.Query()
 		if q.Get("state") != state {
 			http.Error(w, "state mismatch", http.StatusBadRequest)
-			ch <- result{err: fmt.Errorf("state mismatch")}
+
 			return
 		}
 		if e := q.Get("error"); e != "" {
 			http.Error(w, "auth error: "+e, http.StatusBadRequest)
-			ch <- result{err: fmt.Errorf("oauth error: %s", e)}
+			finish(result{err: fmt.Errorf("oauth error: %s", e)})
 			return
 		}
 		w.Header().Set("Content-Type", "text/html")
 		_, _ = fmt.Fprint(w, "<html><body><h2>Authentification reussie.</h2><p>Vous pouvez fermer cet onglet.</p></body></html>")
-		ch <- result{code: q.Get("code")}
+		finish(result{code: q.Get("code")})
 	})
 	srv := &http.Server{Handler: mux}
 	go func() { _ = srv.Serve(ln) }()
@@ -154,6 +175,9 @@ func getClient(ctx context.Context) (*http.Client, error) {
 		return nil, err
 	}
 	tok, err := loadToken()
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
 	if err != nil {
 		tok, err = interactiveAuth(ctx, cfg)
 		if err != nil {
@@ -170,7 +194,9 @@ func getClient(ctx context.Context) (*http.Client, error) {
 		return nil, fmt.Errorf("refresh token (le token est peut-etre expire, supprime %s et relance): %w", p, err)
 	}
 	if refreshed.AccessToken != tok.AccessToken {
-		_ = saveToken(refreshed)
+		if err := saveToken(refreshed); err != nil {
+			return nil, err
+		}
 	}
 	return oauth2.NewClient(ctx, ts), nil
 }

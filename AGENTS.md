@@ -12,7 +12,7 @@ storage or deleting memories are both unattractive. This tool recompresses
 JPEGs that are ALREADY in Drive, in place, so the quota comes back and the
 files, their names, their ids and their dates stay exactly where they were.
 
-How: it lists JPEGs over a size threshold, shells out to ImageMagick's `magick`
+How: it lists JPEGs owned by the authenticated user over a size threshold, shells out to ImageMagick's `magick`
 to find the highest quality factor that fits under `--max-kib` (binary search
 over [40, 92], then a progressive downscale ladder), and replaces the file
 content with `files.update`, restoring the original `modifiedTime`.
@@ -25,7 +25,7 @@ One `main` package, a few hundred lines, no Makefile. **The size is
 the point**: do not grow a framework around it.
 
 Progress is an append-only JSONL log (`processed.jsonl`), which is what makes a
-run resumable after a crash or a Ctrl-C. Lines carrying an `error` are ignored
+run resumable after a crash or a Ctrl-C. New rows match the content checksum and target size. JPEGs carrying another image or video are skipped. Lines carrying an `error` are ignored
 on reload, so a rerun retries exactly the failures.
 
 **Deliberately NOT in scope** (also stated in `README.md`): formats other than

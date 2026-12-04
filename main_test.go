@@ -27,7 +27,7 @@ func TestListImagesThresholdBeforeLimit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	files, err := listImages(ctx, srv, 1024, nil, 1)
+	files, err := listImages(ctx, srv, 1024, nil, 1, 600*1024)
 	if err != nil || len(files) != 1 || files[0].ID != "larger" {
 		t.Fatalf("files = %v, err = %v", files, err)
 	}
@@ -62,7 +62,7 @@ func TestResumeAfterInterruptedLogWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	done, err := loadProcessed(path)
-	if err != nil || !done["first"] || !done["next"] {
+	if err != nil || done["first"].FileID != "first" || done["next"].FileID != "next" {
 		t.Fatalf("completed files = %v, err = %v", done, err)
 	}
 }

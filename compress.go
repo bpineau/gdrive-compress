@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
+	"errors"
 	"fmt"
 	"image"
 	_ "image/jpeg"
@@ -16,6 +18,62 @@ const (
 	maxQuality = 92
 )
 
+var errCompositeJPEG = errors.New("JPEG contains additional media")
+
+// checkStandaloneJPEG walks marker lengths so embedded thumbnails and stuffed
+// bytes within an entropy-coded scan cannot be mistaken for the final marker.
+func checkStandaloneJPEG(data []byte) error {
+	if !bytes.HasPrefix(data, []byte{0xff, 0xd8}) {
+		return fmt.Errorf("missing JPEG start marker")
+	}
+	data = data[2:]
+	scan := false
+	for len(data) > 0 {
+		if scan {
+			i := bytes.IndexByte(data, 0xff)
+			if i < 0 {
+				break
+			}
+			data = data[i:]
+		}
+		if data[0] != 0xff {
+			return fmt.Errorf("invalid JPEG marker")
+		}
+		for len(data) > 0 && data[0] == 0xff {
+			data = data[1:]
+		}
+		if len(data) == 0 {
+			break
+		}
+		marker := data[0]
+		data = data[1:]
+		switch {
+		case scan && (marker == 0 || marker >= 0xd0 && marker <= 0xd7):
+			continue
+		case marker == 0xd9:
+			if len(bytes.Trim(data, "\x00")) != 0 {
+				return errCompositeJPEG
+			}
+			return nil
+		case marker == 0x01:
+			continue
+		}
+		if len(data) < 2 {
+			break
+		}
+		n := int(binary.BigEndian.Uint16(data))
+		if n < 2 || n > len(data) {
+			break
+		}
+		if marker == 0xe2 && bytes.HasPrefix(data[2:n], []byte("MPF\x00")) {
+			return errCompositeJPEG
+		}
+		scan = marker == 0xda
+		data = data[n:]
+	}
+	return fmt.Errorf("incomplete JPEG")
+}
+
 // compressJPEG re-encodes a JPEG to the largest size <= maxSize bytes,
 // preserving EXIF. It binary-searches the JPEG quality factor first;
 // if even q=40 still exceeds maxSize, it progressively downscales the
@@ -28,6 +86,9 @@ const (
 //   - If best q=40 still > maxSize, downscale longest-edge to {2400, 1920,
 //     1600, 1280, 1024} and retry the binary search at each step.
 func compressJPEG(ctx context.Context, in []byte, maxSize int) ([]byte, string, error) {
+	if err := checkStandaloneJPEG(in); err != nil {
+		return nil, "", err
+	}
 	tmpIn, err := writeTemp(in)
 	if err != nil {
 		return nil, "", err

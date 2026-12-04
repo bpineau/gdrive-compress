@@ -47,7 +47,7 @@ Ensuite ajoute ton compte Gmail comme **testeur autorisé** - sinon l'auth sera 
 2. Section **"Test users"** → **"+ Add users"** → saisis l'adresse Gmail du compte dont tu veux compresser les photos (par ex. `monemail@gmail.com`) → **Save**.
 3. La liste prend effet immédiatement, pas besoin d'attendre.
 
-ℹ️ Tu peux laisser l'app en mode **"Testing"** indéfiniment pour un usage perso. Le bouton "Publish app" / "Production" déclenche au contraire une procédure de vérification - ne le presse pas.
+En mode externe **Testing**, Google délivre pour le scope Drive un refresh token valable sept jours. Au-delà, une nouvelle autorisation peut être nécessaire. [Durée de vie des tokens OAuth](https://developers.google.com/identity/protocols/oauth2#expiration)
 
 #### 2.4 Créer le client OAuth
 
@@ -108,8 +108,7 @@ go build .
 
 Le **refresh token** est sauvegardé localement dans
 `~/Library/Application Support/gdrive-compress/token.json` (mode 0600).
-Tu n'auras plus à refaire ce flow tant que tu ne supprimes pas ce fichier ou que
-tu ne révoques pas l'accès depuis https://myaccount.google.com/permissions.
+
 
 `./gdrive-compress --quota` affichera ton usage actuel. Si ça marche, tu es prêt.
 
@@ -139,7 +138,7 @@ L'UI Drive met **24-48 h** à se mettre à jour ; cette commande appelle l'API
 ./gdrive-compress --limit 5 --dump-dir ./samples
 ```
 
-- Liste tous les JPEG > 600 KiB de ton Drive (paginé).
+- Liste les JPEG de plus de 600 KiB dont tu es propriétaire (paginé).
 - Télécharge et recompresse les 5 premiers **en mémoire**.
 - Écrit dans `./samples/` une paire `<id>_orig_<nom>.jpg` + `<id>_new_<nom>.jpg` par image, pour comparer côte à côte.
 - **N'écrit rien dans Drive.**
@@ -158,7 +157,7 @@ open ./samples
 ./gdrive-compress --apply
 ```
 
-Reprend où ça s'est arrêté : `processed.jsonl` mémorise les fichiers déjà remplacés avec succès, ils sont sautés au run suivant. Tu peux interrompre avec Ctrl-C, le fichier en cours termine proprement.
+La reprise compare l'empreinte du contenu et la cible de compression au journal. Un fichier remplacé depuis ou une cible différente sont réexaminés. Pour les anciennes lignes sans empreinte, la reprise utilise la taille à la cible historique de 600 KiB. Ctrl-C annule les traitements en cours.
 
 ### Flags
 
@@ -175,8 +174,10 @@ Reprend où ça s'est arrêté : `processed.jsonl` mémorise les fichiers déjà
 
 ## Comment c'est fait
 
-- **Listing** : `files.list` avec `q="mimeType='image/jpeg' and trashed=false"`, paginé (1000/page), filtré côté client sur `Size > --threshold-kib`.
+- **Listing** : `files.list` avec `q="'me' in owners and mimeType='image/jpeg' and trashed=false"`, paginé (1000/page), filtré côté client sur `Size > --threshold-kib`.
 - **Compression** : appel `magick` en sous-process. Binary search du quality factor sur `[40, 92]`, on garde le plus haut quality dont la taille ≤ `--max-kib`. Si même q=40 dépasse, on downscale le côté le plus long progressivement (2400 → 1920 → 1600 → 1280 → 1024 px) et on relance la binary search à chaque palier. EXIF préservé via les options `-sampling-factor 4:2:0 -interlace Plane -define jpeg:optimize-coding=true` (pas de `-strip`).
+- Les JPEG contenant un second média (Motion Photo, images multiples MPF) sont ignorés pour conserver la vidéo ou les vues supplémentaires.
+- Avant chaque tentative d'envoi, l'outil relit le propriétaire, la version, l'empreinte et la date. Un changement interrompt le remplacement. Il transmet aussi `If-Match` si Drive renvoie un ETag. Sans garantie de mise à jour conditionnelle du serveur, une édition simultanée entre la relecture et l'envoi reste possible.
 - **Remplacement** : `files.update` avec `Media()`. On repasse explicitement le `modifiedTime` original pour ne pas perturber la timeline / le tri Drive.
 - **Robustesse** : retries exponentiels sur 429/5xx jusqu'à 5 tentatives. Si la version recompressée est ≥ l'originale (déjà bien compressée), on saute. Le journal JSONL permet la reprise même si sa dernière ligne a été interrompue. Une erreur de traitement ou d'écriture du journal donne un code de sortie non nul. Le total économisé en mode `--apply` compte les remplacements réussis.
 - **Pas de race** : les workers (par défaut 3) traitent des fichiers distincts, et les écritures dans `processed.jsonl` sont sérialisées par mutex.

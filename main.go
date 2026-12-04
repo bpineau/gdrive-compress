@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/md5"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
@@ -34,6 +36,9 @@ func run() (status int) {
 		quotaOnly    = flag.Bool("quota", false, "Just print live Drive storage quota and exit")
 	)
 	flag.Parse()
+	if flag.NArg() != 0 {
+		log.Fatalf("unexpected argument %q", flag.Arg(0))
+	}
 
 	if !*quotaOnly {
 		switch {
@@ -50,7 +55,7 @@ func run() (status int) {
 			log.Fatal("ImageMagick `magick` introuvable. Installe avec: brew install imagemagick")
 		}
 		if *dumpDir != "" {
-			if err := os.MkdirAll(*dumpDir, 0o755); err != nil {
+			if err := os.MkdirAll(*dumpDir, 0o700); err != nil {
 				log.Fatalf("create dump-dir: %v", err)
 			}
 		}
@@ -96,11 +101,11 @@ func run() (status int) {
 		log.Fatalf("load log: %v", err)
 	}
 	if len(processed) > 0 {
-		fmt.Printf("Reprise: %d fichiers deja traites avec succes seront ignores.\n", len(processed))
+		fmt.Printf("Reprise: %d entrées de progression à comparer au contenu actuel.\n", len(processed))
 	}
 
 	fmt.Println("Listing des images JPEG en cours…")
-	files, err := listImages(ctx, srv, int64(*thresholdKiB)*1024, processed, *limit)
+	files, err := listImages(ctx, srv, int64(*thresholdKiB)*1024, processed, *limit, *maxKiB*1024)
 	if err != nil {
 		log.Fatalf("list: %v", err)
 	}
@@ -202,7 +207,18 @@ func (r *runner) processOne(ctx context.Context, f imgFile) {
 		return
 	}
 
+	checksum := fmt.Sprintf("%x", md5.Sum(in))
+	if f.MD5 != "" && checksum != f.MD5 {
+		logErr(fmt.Errorf("download differs from listed checksum"))
+		return
+	}
 	out, strategy, err := compressJPEG(ctx, in, r.maxSize)
+	if errors.Is(err, errCompositeJPEG) {
+		r.stats.skipped.Add(1)
+		r.record(logEntry{FileID: f.ID, Name: f.Name, OrigSize: int64(len(in)), MD5: checksum, Target: r.maxSize, Skipped: "additional_media", DryRun: !r.apply})
+		fmt.Printf("SKIP %s (additional media)\n", f.Name)
+		return
+	}
 	if err != nil {
 		logErr(fmt.Errorf("compress: %w", err))
 		return
@@ -217,13 +233,13 @@ func (r *runner) processOne(ctx context.Context, f imgFile) {
 
 	if len(out) >= len(in) {
 		r.stats.skipped.Add(1)
-		r.record(logEntry{FileID: f.ID, Name: f.Name, OrigSize: f.Size, NewSize: len(out), Skipped: "no_gain", DryRun: !r.apply})
+		r.record(logEntry{FileID: f.ID, Name: f.Name, OrigSize: f.Size, NewSize: len(out), MD5: checksum, Target: r.maxSize, Skipped: "no_gain", DryRun: !r.apply})
 		fmt.Printf("SKIP %s — recompressed=%s >= orig=%s\n", f.Name, human(int64(len(out))), human(f.Size))
 		return
 	}
 
 	if r.apply {
-		if err := replaceContent(ctx, r.srv, f.ID, "image/jpeg", f.ModifiedTime, out); err != nil {
+		if err := replaceContent(ctx, r.srv, f, out); err != nil {
 			logErr(fmt.Errorf("replace: %w", err))
 			return
 		}
@@ -231,7 +247,7 @@ func (r *runner) processOne(ctx context.Context, f imgFile) {
 	r.stats.bytesIn.Add(int64(len(in)))
 	r.stats.bytesOut.Add(int64(len(out)))
 	r.stats.done.Add(1)
-	r.record(logEntry{FileID: f.ID, Name: f.Name, OrigSize: int64(len(in)), NewSize: len(out), Strategy: strategy, DryRun: !r.apply})
+	r.record(logEntry{FileID: f.ID, Name: f.Name, OrigSize: int64(len(in)), NewSize: len(out), MD5: fmt.Sprintf("%x", md5.Sum(out)), Target: r.maxSize, Strategy: strategy, DryRun: !r.apply})
 	label := "DRY"
 	if r.apply {
 		label = "OK"
@@ -269,10 +285,10 @@ func dumpPair(dumpDir string, f imgFile, orig, recompressed []byte) error {
 	base := strings.NewReplacer("/", "_", "\\", "_").Replace(f.Name)
 	origPath := filepath.Join(dumpDir, prefix+"orig_"+base)
 	newPath := filepath.Join(dumpDir, prefix+"new_"+base)
-	if err := os.WriteFile(origPath, orig, 0o644); err != nil {
+	if err := os.WriteFile(origPath, orig, 0o600); err != nil {
 		return err
 	}
-	return os.WriteFile(newPath, recompressed, 0o644)
+	return os.WriteFile(newPath, recompressed, 0o600)
 }
 
 func human(n int64) string {
