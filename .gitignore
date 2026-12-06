@@ -16,3 +16,4 @@ gdrive-compress
 # OS / local tool state
 .DS_Store
 .claude/settings.local.json
+scratch/collab/
